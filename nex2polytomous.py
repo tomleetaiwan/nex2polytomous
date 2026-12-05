@@ -257,12 +257,33 @@ def _parse_nexus(file_path):
         if taxon in raw_rows:
             raise ValueError(f"MATRIX 物種重複或使用交錯格式：{taxon}")
 
-        states = list("".join(tokens[1:]))
+        state_text = "".join(tokens[1:])
+        states = []
+        index = 0
+        while index < len(state_text):
+            if state_text[index] in "({":
+                closing = ")" if state_text[index] == "(" else "}"
+                group_kind = "多態" if state_text[index] == "(" else "不確定狀態"
+                end = state_text.find(closing, index + 1)
+                if end == -1:
+                    raise ValueError(f"MATRIX 物種 {taxon} 的{group_kind}缺少結尾括號")
+                group = tuple(state_text[index + 1:end])
+                if not group:
+                    raise ValueError(f"MATRIX 物種 {taxon} 的{group_kind}不可為空")
+                states.append(group)
+                index = end + 1
+            else:
+                states.append(state_text[index])
+                index += 1
         if len(states) != num_features:
             raise ValueError(
                 f"MATRIX 物種 {taxon} 有 {len(states)} 個狀態，但 NCHAR={num_features}"
             )
-        invalid_states = sorted(set(states) - allowed_states)
+        invalid_states = sorted({
+            symbol
+            for state in states
+            for symbol in (state if isinstance(state, tuple) else (state,))
+        } - allowed_states)
         if invalid_states:
             raise ValueError(
                 f"MATRIX 物種 {taxon} 包含 FORMAT SYMBOLS 未宣告的狀態："
@@ -279,9 +300,10 @@ def _parse_nexus(file_path):
 def parse_nexus_to_dataframe(file_path, species_selector=None):
     """讀取 NEX 檔案並將形態矩陣轉換為 Pandas DataFrame。
 
-    若提供 species_selector，會在判定缺失特徵前先讓選擇器決定納入的物種。
-    處理前會先「移除」含有缺失符號 (missing/gap symbol，如 '?' 或 '-') 的特徵欄位，
-    確保後續分類樹只根據所選物種都有明確狀態的形態特徵進行分支，
+    若提供 species_selector，會在排除特徵前先讓選擇器決定納入的物種。
+    處理前會先「移除」含有缺失符號 (missing/gap symbol，如 '?' 或 '-')、多態或不確定狀態的特徵欄位。
+    多態與不確定狀態保留為狀態元組，不轉成缺失符號，但採用相同的整欄排除策略，
+    確保後續分類樹只根據所選物種都有明確單一狀態的形態特徵進行分支，
     而不是像過去那樣把缺失值硬轉成 -1 當成一個真實狀態餵給演算法。
     """
     try:
@@ -307,14 +329,18 @@ def parse_nexus_to_dataframe(file_path, species_selector=None):
 
     num_features = len(feature_names)
 
-    # 僅依所選物種移除含缺失符號的特徵欄，而非讓未選物種影響可用特徵
+    # 僅依所選物種排除特徵，不讓未選物種影響可用特徵
     keep_indices = [
         i for i in range(num_features)
-        if all(raw_rows[taxon][i] not in missing_symbols for taxon in selected_species)
+        if all(
+            not isinstance(raw_rows[taxon][i], tuple)
+            and raw_rows[taxon][i] not in missing_symbols
+            for taxon in selected_species
+        )
     ]
     removed_count = num_features - len(keep_indices)
     if removed_count:
-        print(f"🧹 已移除 {removed_count} 個含有缺失符號 (missing symbols) 的特徵欄位，共保留 {len(keep_indices)} 個。")
+        print(f"🧹 已移除 {removed_count} 個含有缺失符號、多態或不確定狀態的特徵欄位，共保留 {len(keep_indices)} 個。")
 
     feature_names = [feature_names[i] for i in keep_indices]
     matrix_data = [
@@ -652,7 +678,7 @@ def main(argv=None):
 
     print(
         f"✅ 成功載入！共選取 {len(df)} 個物種，{len(feature_names)} 個形態特徵"
-        "（已排除所選物種中的缺失值特徵）。"
+        "（已排除所選物種中含缺失符號、多態或不確定狀態的特徵）。"
     )
     required_features = prompt_required_features(feature_names)
     key_rows = build_key_rows(
